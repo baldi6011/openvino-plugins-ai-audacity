@@ -12,6 +12,7 @@ class wxFlexGridSizer;
 class wxWindow;
 class NumericTextCtrl;
 class wxButton;
+class wxSlider;
 
 #include "StatefulEffect.h"
 #include "effects/StatefulEffectUIServices.h"
