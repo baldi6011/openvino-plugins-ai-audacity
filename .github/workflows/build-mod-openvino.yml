@@ -1,0 +1,51 @@
+name: Build mod-openvino.dll (Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'mod-openvino/**'
+      - 'tools/windows/**'
+      - '.github/workflows/build-mod-openvino.yml'
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 350
+
+    steps:
+      - name: Check out this repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install conan
+        run: pip install conan
+
+      - name: Download dependencies and build (this takes a long time)
+        shell: cmd
+        run: |
+          mkdir C:\build
+          cd /d C:\build
+          set BUILD_FOLDER=C:\build
+          call "%GITHUB_WORKSPACE%\tools\windows\prereq.bat"
+          if errorlevel 1 exit /b 1
+          call "%GITHUB_WORKSPACE%\tools\windows\build.bat"
+          if errorlevel 1 exit /b 1
+
+      - name: Show where the DLL ended up
+        if: always()
+        shell: cmd
+        continue-on-error: true
+        run: dir /s /b C:\build\audacity-build\mod-openvino.dll
+
+      - name: Upload mod-openvino.dll
+        uses: actions/upload-artifact@v4
+        with:
+          name: mod-openvino-dll
+          path: C:\build\audacity-build\Release\modules\mod-openvino.dll
+          if-no-files-found: error

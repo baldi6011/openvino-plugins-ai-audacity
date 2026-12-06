@@ -1,6 +1,8 @@
 // Copyright (C) 2024 Intel Corporation
 // SPDX-License-Identifier: GPL-3.0-only
 #include "musicgen.h"
+#include <cmath>
+#include <algorithm>
 #include <ittutils.h>
 #include "musicgen_for_conditional_generation.h"
 
@@ -80,7 +82,8 @@ namespace ov_musicgen
       std::optional< unsigned int > seed,
       float guidance_scale,
       int top_k,
-      std::optional< CallbackParams > callback_params)
+      std::optional< CallbackParams > callback_params,
+      float context_seconds)
    {
       if (seed)
       {
@@ -152,11 +155,40 @@ namespace ov_musicgen
          break;
       }
 
+      // The loaded model has a fixed context window (ncontext_samples). 'context_seconds' lets the
+      // caller use less of it: whatever is older than the last 'effective_context_samples'
+      // gets zeroed out (the window is left-padded with silence, which is also what already happens
+      // when the user's audio is shorter than the window).
+      int64_t effective_context_samples = ncontext_samples;
+      if (context_seconds >= 0.f)
+      {
+         effective_context_samples = std::min<int64_t>(ncontext_samples,
+            (int64_t)std::llround((double)context_seconds * 32000.0));
+      }
+
+      // A context of 0 seconds means there is nothing to continue from.
+      if (audio_to_continue_params && effective_context_samples == 0)
+      {
+         audio_to_continue_params.reset();
+      }
+
       std::optional< torch::Tensor > audio_to_continue_tensor;
       size_t audio_to_continue_samples = 0;
       if (audio_to_continue_params)
       {
          auto audio_to_continue = audio_to_continue_params->audio_to_continue;
+
+         // only keep the last 'effective_context_samples' of what we were given.
+         auto keep_tail = [effective_context_samples](std::shared_ptr<std::vector<float>> v)
+         {
+            if (v && (int64_t)v->size() > effective_context_samples)
+            {
+               return std::make_shared<std::vector<float>>(v->end() - effective_context_samples, v->end());
+            }
+            return v;
+         };
+         audio_to_continue.first = keep_tail(audio_to_continue.first);
+         audio_to_continue.second = keep_tail(audio_to_continue.second);
 
          if (!audio_to_continue.first)
          {
@@ -288,11 +320,23 @@ namespace ov_musicgen
          //todo, handle stereo case.
          if (total_tokens_left_to_generate > 0)
          {
-            audio_to_continue_tensor = torch::from_blob(output_wav0->data() + (output_wav0->size() - ncontext_samples), { 1, ncontext_samples });
+            // last 'ncontext_samples' of the output, with everything except the last
+            // 'effective_context_samples' silenced (copy, so that we never modify the output itself).
+            auto tail_context = [&](std::vector<float>& wav) -> torch::Tensor
+            {
+               auto t = torch::from_blob(wav.data() + (wav.size() - ncontext_samples), { 1, ncontext_samples }).clone();
+               if (effective_context_samples < ncontext_samples)
+               {
+                  t.slice(1, 0, ncontext_samples - effective_context_samples).zero_();
+               }
+               return t;
+            };
+
+            audio_to_continue_tensor = tail_context(*output_wav0);
 
             if (output_wav1)
             {
-               auto audio_to_continue_tensor1 = torch::from_blob(output_wav1->data() + (output_wav1->size() - ncontext_samples), { 1, ncontext_samples });
+               auto audio_to_continue_tensor1 = tail_context(*output_wav1);
 
                audio_to_continue_tensor = torch::stack({ audio_to_continue_tensor->squeeze(0), audio_to_continue_tensor1.squeeze() });
             }

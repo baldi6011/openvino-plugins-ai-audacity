@@ -29,6 +29,11 @@
 
 #include "widgets/valnum.h"
 #include <wx/choice.h>
+#include <wx/slider.h>
+#include <wx/stattext.h>
+#include <cmath>
+#include <cstdio>
+#include <algorithm>
 #include "FileNames.h"
 #include "CodeConversions.h"
 #include "SyncLock.h"
@@ -48,7 +53,7 @@ namespace { BuiltinEffectsModule::Registration< EffectOVMusicGenerationLLM > reg
 BEGIN_EVENT_TABLE(EffectOVMusicGenerationLLM, wxEvtHandler)
 EVT_BUTTON(ID_Type_UnloadModelsButton, EffectOVMusicGenerationLLM::OnUnloadModelsButtonClicked)
 EVT_BUTTON(ID_Type_DeviceInfoButton, EffectOVMusicGenerationLLM::OnDeviceInfoButtonClicked)
-EVT_CHOICE(ID_Type_ContextLength, EffectOVMusicGenerationLLM::OnContextLengthChanged)
+EVT_SLIDER(ID_Type_ContextLength, EffectOVMusicGenerationLLM::OnContextLengthChanged)
 EVT_CHECKBOX(ID_Type_AudioContinuationCheckBox, EffectOVMusicGenerationLLM::OnContextLengthChanged)
 EVT_CHECKBOX(ID_Type_AudioContinuationAsNewTrackCheckBox, EffectOVMusicGenerationLLM::OnContextLengthChanged)
 END_EVENT_TABLE()
@@ -153,12 +158,6 @@ EffectOVMusicGenerationLLM::EffectOVMusicGenerationLLM()
       if (d == "NPU") continue;
 
       mGuiDeviceNonVPUSupportedSelections.push_back(wxString(d));
-   }
-
-   std::vector<std::string> context_length_choices = { "5 Seconds", "10 Seconds" };
-   for (auto d : context_length_choices)
-   {
-      mGuiContextLengthSelections.push_back({ TranslatableString{ wxString(d), {}} });
    }
 
    mModelSelections = FindAvailableModels();
@@ -310,15 +309,20 @@ bool EffectOVMusicGenerationLLM::Process(EffectInstance&, EffectSettings& settin
       auto musicgen_dec0_device = audacity::ToUTF8(mTypeChoiceDeviceCtrl_Decode0->GetString(m_deviceSelectionChoice_MusicGenDecode0));
       auto musicgen_dec1_device = audacity::ToUTF8(mTypeChoiceDeviceCtrl_Decode1->GetString(m_deviceSelectionChoice_MusicGenDecode1));
 
+      // The context length is now a slider. The shipped models have a fixed 5s or 10s context window,
+      // so pick the smallest window that fits the requested context. The window is
+      // left-padded with silence when the requested context is shorter than the window.
+      const double context_seconds = GetEffectiveContextSeconds();
+
       ov_musicgen::MusicGenConfig::ContinuationContext continuation_context;
-      if (m_contextLengthChoice == 0)
+      if (context_seconds <= 5.0)
       {
-         std::cout << "continuation context of 5 seconds..." << std::endl;
+         std::cout << "continuation context of " << context_seconds << " seconds (using 5 second model window)..." << std::endl;
          continuation_context = ov_musicgen::MusicGenConfig::ContinuationContext::FIVE_SECONDS;
       }
       else
       {
-         std::cout << "continuation context of 10 seconds..." << std::endl;
+         std::cout << "continuation context of " << context_seconds << " seconds (using 10 second model window)..." << std::endl;
          continuation_context = ov_musicgen::MusicGenConfig::ContinuationContext::TEN_SECONDS;
       }
 
@@ -477,14 +481,9 @@ bool EffectOVMusicGenerationLLM::Process(EffectInstance&, EffectSettings& settin
 
          if (_AudioContinuationCheckBox->GetValue() || ((float)mDurationT->GetValue() > 20))
          {
-            if (m_contextLengthChoice == 0)
-            {
-               descriptor_str += ", Context Length = 5s";
-            }
-            else
-            {
-               descriptor_str += ", Context Length = 10s";
-            }
+            char ctx_buf[32];
+            snprintf(ctx_buf, sizeof(ctx_buf), "%.1f", context_seconds);
+            descriptor_str += ", Context Length = " + std::string(ctx_buf) + "s";
          }
 
          added_trackName = wxString("(" + descriptor_str + ")");
@@ -514,29 +513,19 @@ bool EffectOVMusicGenerationLLM::Process(EffectInstance&, EffectSettings& settin
                if (((mT0 >= left->GetStartTime()) && (mT0 < left->GetEndTime())) || ((mT1 >= left->GetStartTime()) && (mT1 < left->GetEndTime())))
                {
                   audio_to_continue_start = mT0;
-                  audio_to_continue_end = mT1;
+                  // don't count silence past the end of the track as context
+                  audio_to_continue_end = std::min(mT1, left->GetEndTime());
                }
                else
                {
-                  audio_to_continue_start = mT0 - 10.f;
+                  audio_to_continue_start = mT0 - context_seconds;
                   audio_to_continue_end = mT0;
                }
 
-               double max_context_length = 0.f;
-               switch (_musicgen_config.m_continuation_context)
+               // Only use the last 'context_seconds' of the available audio.
+               if ((audio_to_continue_end - audio_to_continue_start) > context_seconds)
                {
-               case ov_musicgen::MusicGenConfig::ContinuationContext::FIVE_SECONDS:
-                  max_context_length = 5.;
-                  break;
-
-               case ov_musicgen::MusicGenConfig::ContinuationContext::TEN_SECONDS:
-                  max_context_length = 10.;
-                  break;
-               }
-
-               if ((audio_to_continue_end - audio_to_continue_start) > max_context_length)
-               {
-                  audio_to_continue_start = audio_to_continue_end - max_context_length;
+                  audio_to_continue_start = audio_to_continue_end - context_seconds;
                }
 
                std::cout << "audio_to_continue_start = " << audio_to_continue_start << std::endl;
@@ -545,99 +534,108 @@ bool EffectOVMusicGenerationLLM::Process(EffectInstance&, EffectSettings& settin
                if (audio_to_continue_start < left->GetStartTime())
                   audio_to_continue_start = left->GetStartTime();
 
-               auto start_s = left->TimeToLongSamples(audio_to_continue_start);
-               auto end_s = left->TimeToLongSamples(audio_to_continue_end);
-
-               size_t audio_to_continue_samples = (end_s - start_s).as_size_t();
-
-               Floats entire_input{ audio_to_continue_samples };
-
-               bool bOkay = left->GetFloats(entire_input.get(), start_s, audio_to_continue_samples);
-               if (!bOkay)
+               // A context length of 0 means there is no audio to continue from. Just generate from the prompt,
+               // starting where the context would have ended.
+               if (context_seconds <= 0.0 || audio_to_continue_end <= audio_to_continue_start)
                {
-                  throw std::runtime_error("unable to get all left samples. GetFloats() failed for " +
-                     std::to_string(audio_to_continue_samples) + "samples");
+                  audio_to_continue_start = audio_to_continue_end;
                }
-
-               auto& tmpLeft = **iter++;
-               tmpLeft.Append((samplePtr)entire_input.get(), floatSample, audio_to_continue_samples);
-
-               if (track->Channels().size() > 1)
+               else
                {
-                  auto right = track->GetChannel(1);
-                  bOkay = right->GetFloats(entire_input.get(), start_s, audio_to_continue_samples);
-                  if (!bOkay)
-                  {
-                     throw std::runtime_error("unable to get all right samples. GetFloats() failed for " +
-                        std::to_string(audio_to_continue_samples) + " samples");
-                  }
-                  auto& tmpRight = **iter;
-                  tmpRight.Append((samplePtr)entire_input.get(), floatSample, audio_to_continue_samples);
-               }
+                  auto start_s = left->TimeToLongSamples(audio_to_continue_start);
+                  auto end_s = left->TimeToLongSamples(audio_to_continue_end);
 
-               pTmpTrack->Flush();
+                  size_t audio_to_continue_samples = (end_s - start_s).as_size_t();
 
-               if (pTmpTrack->GetRate() != 32000)
-               {
-                  pTmpTrack->Resample(32000, mProgress);
-               }
+                  Floats entire_input{ audio_to_continue_samples };
 
-               std::pair<std::shared_ptr<std::vector<float>>, std::shared_ptr<std::vector<float>>> wav_pair;
-               {
-                  auto pResampledTrack = pTmpTrack->GetChannel(0);
-
-                  auto start = pResampledTrack->GetStartTime();
-                  auto end = pResampledTrack->GetEndTime();
-
-                  auto start_s = pResampledTrack->TimeToLongSamples(start);
-                  auto end_s = pResampledTrack->TimeToLongSamples(end);
-
-                  audio_to_continue_samples = (end_s - start_s).as_size_t();
-
-                  std::shared_ptr< std::vector<float> > resampled_samples_left = std::make_shared< std::vector<float> >(audio_to_continue_samples);
-                  bool bOkay = pResampledTrack->GetFloats(resampled_samples_left->data(), start_s, audio_to_continue_samples);
+                  bool bOkay = left->GetFloats(entire_input.get(), start_s, audio_to_continue_samples);
                   if (!bOkay)
                   {
                      throw std::runtime_error("unable to get all left samples. GetFloats() failed for " +
                         std::to_string(audio_to_continue_samples) + "samples");
                   }
 
+                  auto& tmpLeft = **iter++;
+                  tmpLeft.Append((samplePtr)entire_input.get(), floatSample, audio_to_continue_samples);
 
-                  wav_pair.first = resampled_samples_left;
-
-                  if (_musicgen_config.bStereo)
+                  if (track->Channels().size() > 1)
                   {
-                     if (pTmpTrack->Channels().size() > 1)
+                     auto right = track->GetChannel(1);
+                     bOkay = right->GetFloats(entire_input.get(), start_s, audio_to_continue_samples);
+                     if (!bOkay)
                      {
-                        auto pResampledTrackR = pTmpTrack->GetChannel(1);
-                        std::shared_ptr< std::vector<float> > resampled_samples_right = std::make_shared< std::vector<float> >(audio_to_continue_samples);
-                        bool bOkay = pResampledTrackR->GetFloats(resampled_samples_right->data(), start_s, audio_to_continue_samples);
-                        if (!bOkay)
-                        {
-                           throw std::runtime_error("unable to get all right samples. GetFloats() failed for " +
-                              std::to_string(audio_to_continue_samples) + "samples");
-                        }
-
-                        wav_pair.second = resampled_samples_right;
+                        throw std::runtime_error("unable to get all right samples. GetFloats() failed for " +
+                           std::to_string(audio_to_continue_samples) + " samples");
                      }
-                     else
-                     {
-                        //we're setting both R & L channels to the same thing -- so divide by 2.
-                        float* pResampled = resampled_samples_left->data();
-                        for (size_t i = 0; i < resampled_samples_left->size(); i++)
-                        {
-                           pResampled[i] /= 2.f;
-                        }
-                        wav_pair.second = resampled_samples_left;
-                     }
+                     auto& tmpRight = **iter;
+                     tmpRight.Append((samplePtr)entire_input.get(), floatSample, audio_to_continue_samples);
                   }
 
-                  std::cout << "okay, set audio to continue to " << audio_to_continue_samples << " samples..." << std::endl;
-               }
+                  pTmpTrack->Flush();
 
-               params.audio_to_continue = wav_pair;
-               params.bReturnAudioToContinueInOutput = _AudioContinuationAsNewTrackCheckBox->GetValue();
-               audio_to_continue_params = params;
+                  if (pTmpTrack->GetRate() != 32000)
+                  {
+                     pTmpTrack->Resample(32000, mProgress);
+                  }
+
+                  std::pair<std::shared_ptr<std::vector<float>>, std::shared_ptr<std::vector<float>>> wav_pair;
+                  {
+                     auto pResampledTrack = pTmpTrack->GetChannel(0);
+
+                     auto start = pResampledTrack->GetStartTime();
+                     auto end = pResampledTrack->GetEndTime();
+
+                     auto start_s = pResampledTrack->TimeToLongSamples(start);
+                     auto end_s = pResampledTrack->TimeToLongSamples(end);
+
+                     audio_to_continue_samples = (end_s - start_s).as_size_t();
+
+                     std::shared_ptr< std::vector<float> > resampled_samples_left = std::make_shared< std::vector<float> >(audio_to_continue_samples);
+                     bool bOkay = pResampledTrack->GetFloats(resampled_samples_left->data(), start_s, audio_to_continue_samples);
+                     if (!bOkay)
+                     {
+                        throw std::runtime_error("unable to get all left samples. GetFloats() failed for " +
+                           std::to_string(audio_to_continue_samples) + "samples");
+                     }
+
+
+                     wav_pair.first = resampled_samples_left;
+
+                     if (_musicgen_config.bStereo)
+                     {
+                        if (pTmpTrack->Channels().size() > 1)
+                        {
+                           auto pResampledTrackR = pTmpTrack->GetChannel(1);
+                           std::shared_ptr< std::vector<float> > resampled_samples_right = std::make_shared< std::vector<float> >(audio_to_continue_samples);
+                           bool bOkay = pResampledTrackR->GetFloats(resampled_samples_right->data(), start_s, audio_to_continue_samples);
+                           if (!bOkay)
+                           {
+                              throw std::runtime_error("unable to get all right samples. GetFloats() failed for " +
+                                 std::to_string(audio_to_continue_samples) + "samples");
+                           }
+
+                           wav_pair.second = resampled_samples_right;
+                        }
+                        else
+                        {
+                           //we're setting both R & L channels to the same thing -- so divide by 2.
+                           float* pResampled = resampled_samples_left->data();
+                           for (size_t i = 0; i < resampled_samples_left->size(); i++)
+                           {
+                              pResampled[i] /= 2.f;
+                           }
+                           wav_pair.second = resampled_samples_left;
+                        }
+                     }
+
+                     std::cout << "okay, set audio to continue to " << audio_to_continue_samples << " samples..." << std::endl;
+                  }
+
+                  params.audio_to_continue = wav_pair;
+                  params.bReturnAudioToContinueInOutput = _AudioContinuationAsNewTrackCheckBox->GetValue();
+                  audio_to_continue_params = params;
+               } // context_seconds > 0
             }
          }
 
@@ -645,7 +643,7 @@ bool EffectOVMusicGenerationLLM::Process(EffectInstance&, EffectSettings& settin
          mProgMessage = "Running Music Generation";
 
          auto musicgen_pipeline_run_future = std::async(std::launch::async,
-            [this, &seed, &audio_to_continue_params]
+            [this, &seed, &audio_to_continue_params, context_seconds]
             {
 
                ov_musicgen::CallbackParams callback_params;
@@ -659,7 +657,8 @@ bool EffectOVMusicGenerationLLM::Process(EffectInstance&, EffectSettings& settin
                   seed,
                   mGuidanceScale,
                   mTopK,
-                  callback_params);
+                  callback_params,
+                  (float)context_seconds);
 
                return wav;
             }
@@ -1049,11 +1048,27 @@ void EffectOVMusicGenerationLLM::DoPopulateOrExchange(
 
       S.StartMultiColumn(2, wxLEFT);
       {
-         mTypeChoiceContextLength = S.Id(ID_Type_ContextLength)
-            .MinSize({ -1, -1 })
-            .Validator<wxGenericValidator>(&m_contextLengthChoice)
-            .AddChoice(XXO("Context Length:"),
-               Msgids(mGuiContextLengthSelections.data(), mGuiContextLengthSelections.size()));
+         // Context length slider: 0 seconds .. full length of the audio the effect is applied to.
+         mContextSourceSeconds = GetContextSourceSeconds();
+         const int max_ticks = std::max(1, (int)std::ceil(mContextSourceSeconds * kContextSliderTicksPerSecond));
+         // (m_contextLengthTicks is the user's preferred value; it's only changed by the user moving
+         // the slider, so a short selection doesn't permanently lower it.)
+         const int initial_ticks = std::max(0, std::min(m_contextLengthTicks, max_ticks));
+
+         mContextSlider = S.Id(ID_Type_ContextLength)
+            .Name(XO("Context Length"))
+            .AddSlider(XO("Context Length:"), initial_ticks, max_ticks, 0);
+         mContextSlider->SetMinSize({ 300, -1 });
+         mContextSlider->SetLineSize(1);                                 // arrow keys: 0.1s
+         mContextSlider->SetPageSize(kContextSliderTicksPerSecond);      // page up/down: 1s
+
+      }
+      S.EndMultiColumn();
+
+      S.StartMultiColumn(1, wxLEFT);
+      {
+         mContextSliderLabel = S.AddVariableText(XO("Context Length"));
+         UpdateContextSliderLabel();
       }
       S.EndMultiColumn();
 
@@ -1176,14 +1191,19 @@ void EffectOVMusicGenerationLLM::SetContinuationContextWarning()
       //
 
       double current_selection_size = mT1 - mT0;
-      std::cout << "mTypeChoiceContextLength->GetSelection() = " << mTypeChoiceContextLength->GetCurrentSelection() << std::endl;
+      double context_selection_size = GetEffectiveContextSeconds();
 
-      int context_length_choice = mTypeChoiceContextLength->GetCurrentSelection() == -1 ? m_contextLengthChoice : mTypeChoiceContextLength->GetCurrentSelection();
-      double context_selection_size = (context_length_choice == 1) ? 10. : 5;
+      char num_buf[32];
+      snprintf(num_buf, sizeof(num_buf), "%.1f", context_selection_size);
 
-      if (current_selection_size > context_selection_size)
+      if (context_selection_size <= 0.0)
       {
-         std::string warning_message = "Note: Given the 'Context Length' chosen above, only the last " + std::to_string((int)context_selection_size) + " seconds of your selection will be used as continuation context.";
+         std::string warning_message = "Note: Context Length is 0, so none of your existing audio will be used as context. New audio will be generated from the prompt alone.";
+         _continuationContextWarning->SetLabelText(wxString(warning_message));
+      }
+      else if (current_selection_size > context_selection_size)
+      {
+         std::string warning_message = "Note: Given the 'Context Length' chosen above, only the last " + std::string(num_buf) + " seconds of your selection will be used as continuation context.";
          std::cout << "Setting message to: " << warning_message << std::endl;
          auto warn_msg = wxString(warning_message);
          _continuationContextWarning->SetLabelText(warn_msg);
@@ -1198,8 +1218,19 @@ void EffectOVMusicGenerationLLM::SetContinuationContextWarning()
    }
    else
    {
-      int context_selection_size = (m_contextLengthChoice == 0) ? 5 : 10;
-      std::string warning_message = "Note: Given the chosen 'Context Length' above, the previous " + std::to_string(context_selection_size) + " seconds prior to your selection will be used as continuation context.";
+      double context_selection_size = GetEffectiveContextSeconds();
+      char num_buf[32];
+      snprintf(num_buf, sizeof(num_buf), "%.1f", context_selection_size);
+
+      std::string warning_message;
+      if (context_selection_size <= 0.0)
+      {
+         warning_message = "Note: Context Length is 0, so none of your existing audio will be used as context. New audio will be generated from the prompt alone.";
+      }
+      else
+      {
+         warning_message = "Note: Given the chosen 'Context Length' above, the previous " + std::string(num_buf) + " seconds prior to your selection will be used as continuation context.";
+      }
       auto warn_msg = wxString(warning_message);
       _continuationContextWarning->SetLabelText(warn_msg);
    }
@@ -1210,9 +1241,77 @@ void EffectOVMusicGenerationLLM::SetContinuationContextWarning()
    _continuationContextWarning->Show();
 }
 
+double EffectOVMusicGenerationLLM::GetContextSourceSeconds()
+{
+   EffectOutputTracks outputs{ *mTracks, GetType(), {{ mT0, mT1 }} };
+   auto selected = outputs.Get().Selected<WaveTrack>();
+   if (selected.size() != 1)
+   {
+      return kMaxModelContextSeconds;
+   }
+
+   auto left = (*selected.begin())->GetChannel(0);
+   const double t0 = left->GetStartTime();
+   const double t1 = left->GetEndTime();
+   if (t1 <= t0)
+   {
+      // empty track: nothing to continue from.
+      return kMaxModelContextSeconds;
+   }
+
+   double available;
+   if (((mT0 >= t0) && (mT0 < t1)) || ((mT1 >= t0) && (mT1 < t1)))
+   {
+      // the selection overlaps the track: the selection is the context source.
+      available = std::min(mT1, t1) - std::max(mT0, t0);
+   }
+   else
+   {
+      // otherwise it's all of the audio that comes before the cursor.
+      available = mT0 - t0;
+   }
+
+   return (available > 0.0) ? available : kMaxModelContextSeconds;
+}
+
+double EffectOVMusicGenerationLLM::GetContextSliderSeconds() const
+{
+   const int ticks = mContextSlider ? mContextSlider->GetValue() : m_contextLengthTicks;
+   return (double)ticks / kContextSliderTicksPerSecond;
+}
+
+double EffectOVMusicGenerationLLM::GetEffectiveContextSeconds() const
+{
+   return std::min(GetContextSliderSeconds(), kMaxModelContextSeconds);
+}
+
+void EffectOVMusicGenerationLLM::UpdateContextSliderLabel()
+{
+   if (!mContextSlider || !mContextSliderLabel)
+      return;
+
+   char buf[160];
+   const double seconds = GetContextSliderSeconds();
+   if (seconds > kMaxModelContextSeconds)
+   {
+      snprintf(buf, sizeof(buf), "%.1f s of %.1f s (the AI models can use at most the last %.0f s)",
+         seconds, mContextSourceSeconds, kMaxModelContextSeconds);
+   }
+   else
+   {
+      snprintf(buf, sizeof(buf), "%.1f s of %.1f s", seconds, mContextSourceSeconds);
+   }
+   mContextSliderLabel->SetLabelText(wxString(buf));
+}
+
 void EffectOVMusicGenerationLLM::OnContextLengthChanged(wxCommandEvent& evt)
 {
    std::cout << "OnContextLengthChanged called" << std::endl;
+   if (mContextSlider && (evt.GetId() == ID_Type_ContextLength))
+   {
+      m_contextLengthTicks = mContextSlider->GetValue();
+   }
+   UpdateContextSliderLabel();
    SetContinuationContextWarning();
 }
 

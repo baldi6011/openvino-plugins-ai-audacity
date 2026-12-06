@@ -27,7 +27,13 @@ namespace ov_musicgen
          std::optional< unsigned int > seed,
          float guidance_scale = 3.f,
          int top_k = 250,
-         std::optional< CallbackParams > callback_params = {});
+         std::optional< CallbackParams > callback_params = {},
+         // How many seconds of context (counted back from the end of the audio_to_continue, or
+         // from the end of what was just generated when extending past the model's max length)
+         // are actually shown to the model. The remainder of the model's fixed context window is
+         // zero-padded. Negative means 'use the model's full window'. It is clamped to the window
+         // size of the loaded model (5s or 10s). 0 means no context at all.
+         float context_seconds = -1.f);
 
    private:
 

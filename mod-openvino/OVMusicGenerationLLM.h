@@ -97,6 +97,26 @@ private:
    };
 
    void OnContextLengthChanged(wxCommandEvent& evt);
+
+   // The context length slider works in tenths of a second.
+   static constexpr int kContextSliderTicksPerSecond = 10;
+
+   // The shipped MusicGen models have a fixed context window of 5s or 10s,
+   // so no more than this much context can ever be given to the model.
+   static constexpr double kMaxModelContextSeconds = 10.0;
+
+   // Full length (seconds) of the audio that could be used as context: the selection if
+   // it overlaps the selected track, otherwise everything on the track before the cursor.
+   // If there's no such audio, kMaxModelContextSeconds is returned.
+   double GetContextSourceSeconds();
+
+   // What the slider is currently set to, in seconds (0 .. GetContextSourceSeconds()).
+   double GetContextSliderSeconds() const;
+
+   // GetContextSliderSeconds(), clamped to what the models can actually take.
+   double GetEffectiveContextSeconds() const;
+
+   void UpdateContextSliderLabel();
    void OnUnloadModelsButtonClicked(wxCommandEvent& evt);
    void OnDeviceInfoButtonClicked(wxCommandEvent& evt);
 
@@ -140,9 +160,10 @@ private:
    std::shared_ptr<ov_musicgen::MusicGen> _musicgen;
    ov_musicgen::MusicGenConfig _musicgen_config;
 
-   std::vector< EnumValueSymbol > mGuiContextLengthSelections;
-   int m_contextLengthChoice = 1; //default to 10s
-   wxChoice* mTypeChoiceContextLength;
+   int m_contextLengthTicks = 10 * kContextSliderTicksPerSecond; //default to 10s
+   wxSlider* mContextSlider = nullptr;
+   wxStaticText* mContextSliderLabel = nullptr;
+   double mContextSourceSeconds = kMaxModelContextSeconds;
 
    std::vector< std::string > mModelSelections;
    std::vector< EnumValueSymbol > mGuiModelSelections;

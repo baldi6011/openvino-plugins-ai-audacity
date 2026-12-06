@@ -19,9 +19,10 @@ It can be found under the **Generate** menu:
 7. **Seed**: Used to initialize the RNG (random noise generator). If left blank, an arbitrary value is chosen as a seed, and will be different each time you click 'Generate', and so generated results may greatly vary for each 'Generate'. And this can be a good thing for experimentation. To generate consistent results, or to recreate something previously generated, the seed should be set.
 8. **Guidance Scale**: A value that represents how much the generation will adhere to your text prompt. A higher value can encourage the model to adhere closer to the prompt, but can decrease audio quality. Recommended to set between 2 and 4.
 9. **TopK**: This is used to fine-tune the 'randomness' in the generated output, and can be used to shift the balance between coherence & creativity in the generated output. For more coherent, structured musical pieces, you might opt for a lower 'topK' value, such as 50. For more experimental, diverse compositions, a higher 'topK' such as 250 (or higher!) can be used. 
-10. **Context Length**: This is used in a couple of ways:
+10. **Context Length**: A slider that goes from 0 seconds up to the full length of the audio the effect is being applied to (your selection, or the audio before the cursor). It is used in a couple of ways:
     - If the duration of the generated audio snippet is longer than 20 seconds, the pipeline will use the last *N* seconds of audio as context to initialize the model to produce the next audio snippet.
     - If Audio Continuation is enabled, this controls the (maximum) amount of audio that will be used as context to generate a continuation of.
+    - At 0 seconds no existing audio is used as context. Note that the MusicGen models have a fixed 10 second context window, so values above 10 seconds behave like 10 seconds (the last 10 seconds are used).
 12. **Audio Continuation** Options: If applicable, these check boxes enable use of *Audio Continuation* features. See [here] for some sample videos that demonstrate use of these features.
     - Audio Continuation: If checked, audio continuation is enabled, meaning that some already exisiting snippet of music will be used to 'kick start' generation.
     - Audio Continuation on New Track: If checked, the generated audio along with the re-EnCodec'ed source audio will be added on a new track.
