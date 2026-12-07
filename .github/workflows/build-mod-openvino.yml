@@ -1,4 +1,3 @@
-$yml = @'
 name: Build mod-openvino.dll (Windows)
 
 on:
@@ -81,5 +80,3 @@ jobs:
           name: mod-openvino-dll
           path: C:\build\audacity-build\Release\modules\mod-openvino.dll
           if-no-files-found: error
-'@
-[System.IO.File]::WriteAllText("$PWD\.github\workflows\build-mod-openvino.yml", $yml)
