@@ -1,3 +1,4 @@
+$yml = @'
 name: Build mod-openvino.dll (Windows)
 
 on:
@@ -26,7 +27,7 @@ jobs:
       - name: Install conan
         run: pip install conan
 
-      - name: Download dependencies and build (this takes a long time)
+      - name: Download dependencies
         shell: cmd
         run: |
           mkdir C:\build
@@ -34,6 +35,37 @@ jobs:
           set BUILD_FOLDER=C:\build
           call "%GITHUB_WORKSPACE%\tools\windows\prereq.bat"
           if errorlevel 1 exit /b 1
+
+      - name: Patch Audacity source for newer MSVC
+        shell: pwsh
+        run: |
+          $added = "#include <chrono>`nusing namespace std::chrono_literals;`n"
+          $insert = [Text.Encoding]::ASCII.GetBytes($added)
+          $roots = 'C:\build\audacity\libraries','C:\build\audacity\src','C:\build\audacity\modules'
+          $fixed = 0
+          foreach ($f in Get-ChildItem -Path $roots -Recurse -Filter *.cpp -File) {
+            $bytes = [IO.File]::ReadAllBytes($f.FullName)
+            if ($bytes.Length -eq 0) { continue }
+            $text = [Text.Encoding]::UTF8.GetString($bytes)
+            if (($text -cmatch '(?<![\w.])\d+(\.\d+)?(ms|us|ns)(?!\w)') -and ($text -cnotmatch 'chrono_literals')) {
+              $bom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+              $skip = 0
+              if ($bom) { $skip = 3 }
+              $out = New-Object System.Collections.Generic.List[byte]
+              if ($bom) { $out.AddRange([byte[]]@(0xEF,0xBB,0xBF)) }
+              $out.AddRange($insert)
+              $out.AddRange([byte[]]($bytes[$skip..($bytes.Length - 1)]))
+              [IO.File]::WriteAllBytes($f.FullName, $out.ToArray())
+              Write-Host "patched $($f.FullName)"
+              $fixed++
+            }
+          }
+          Write-Host "patched $fixed file(s)"
+
+      - name: Build Audacity and mod-openvino (this takes a long time)
+        shell: cmd
+        run: |
+          cd /d C:\build
           call "%GITHUB_WORKSPACE%\tools\windows\build.bat"
           if errorlevel 1 exit /b 1
 
@@ -49,3 +81,5 @@ jobs:
           name: mod-openvino-dll
           path: C:\build\audacity-build\Release\modules\mod-openvino.dll
           if-no-files-found: error
+'@
+[System.IO.File]::WriteAllText("$PWD\.github\workflows\build-mod-openvino.yml", $yml)
