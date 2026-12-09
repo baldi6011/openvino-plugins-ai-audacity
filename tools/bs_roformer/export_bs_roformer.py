@@ -79,6 +79,8 @@ def load_model(msst_dir, config_path, ckpt_path, depth=0):
     if unexpected[:5]:
         print("  unexpected (first 5):", unexpected[:5])
     model.eval()
+    for prm in model.parameters():
+        prm.requires_grad_(False)          # inference only: don't let autograd keep activations around
     return model, cfg
 
 
@@ -149,9 +151,14 @@ def main():
 
     import openvino as ov
     print("openvino", ov.__version__)
+    import gc
+    gc.collect()
     t0 = time.time()
-    ov_model = ov.convert_model(core, example_input=x)
+    with torch.no_grad():
+        ov_model = ov.convert_model(core, example_input=x)
     print(f"converted in {time.time()-t0:.1f}s")
+    del core
+    gc.collect()
     ov_model.reshape([1, 2050, T, 2])                  # static shapes (the plugin feeds fixed-size chunks)
     ov_model.inputs[0].get_tensor().set_names({"stft_repr"})
     ov_model.outputs[0].get_tensor().set_names({"mask"})
