@@ -77,6 +77,8 @@ set( SOURCES
       OVWhisperTranscription.h
       htdemucs.cpp
       htdemucs.h
+      bsroformer.cpp
+      bsroformer.h
       ${OV_MUSICGEN_SOURCES}
       OpenVINO.cpp
       OVStringUtils.h

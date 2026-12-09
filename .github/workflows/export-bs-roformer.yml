@@ -1,0 +1,63 @@
+name: Export BS-RoFormer model (OpenVINO format)
+
+# Converts the viperx BS-RoFormer (ep 317) vocal separation model into the OpenVINO files
+# that the Music Separation effect looks for (bs_roformer.xml + bs_roformer.bin).
+# Run from the Actions tab ("Run workflow"), then download the "bs-roformer-openvino" artifact.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Check out this repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu || pip install torch
+          pip install openvino numpy einops rotary-embedding-torch beartype pyyaml packaging
+          python -c "import torch, openvino; print('torch', torch.__version__, '| openvino', openvino.__version__)"
+
+      - name: Download reference code, config and weights
+        run: |
+          git clone --depth 1 https://github.com/ZFTurbo/Music-Source-Separation-Training.git msst
+          curl -fL --retry 3 -o ep317.ckpt https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/model_bs_roformer_ep_317_sdr_12.9755.ckpt
+          ls -la ep317.ckpt
+
+      - name: Export to OpenVINO
+        run: |
+          python tools/bs_roformer/export_bs_roformer.py \
+            --msst msst \
+            --config msst/configs/viperx/model_bs_roformer_ep_317_sdr_12.9755.yaml \
+            --ckpt ep317.ckpt \
+            --out bs_roformer
+          ls -la bs_roformer
+
+      - name: Run the original PyTorch model for comparison
+        run: |
+          python tools/bs_roformer/make_ref.py msst msst/configs/viperx/model_bs_roformer_ep_317_sdr_12.9755.yaml ep317.ckpt ref 352800 0
+
+      # The plugin is built against OpenVINO 2024.6, so check that exact runtime can load and run the file.
+      - name: Verify with OpenVINO 2024.6 (the version the plugin uses)
+        run: |
+          pip install --target ov2024 "openvino==2024.6.0"
+          PYTHONPATH=ov2024 python tools/bs_roformer/verify_ir.py bs_roformer/bs_roformer.xml ref
+
+      - name: Upload model
+        uses: actions/upload-artifact@v4
+        with:
+          name: bs-roformer-openvino
+          path: |
+            bs_roformer/bs_roformer.xml
+            bs_roformer/bs_roformer.bin
+          if-no-files-found: error

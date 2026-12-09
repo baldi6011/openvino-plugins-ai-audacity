@@ -13,6 +13,7 @@
 #include "TimeWarper.h"
 #include "LoadEffects.h"
 #include "htdemucs.h"
+#include "bsroformer.h"
 
 #include <wx/intl.h>
 #include <wx/valgen.h>
@@ -54,6 +55,7 @@ EffectOVMusicSeparation::EffectOVMusicSeparation()
 
    mGuiSeparationModeSelections.push_back({ TranslatableString{ wxString("(2 Stem) Instrumental, Vocals"), {}} });
    mGuiSeparationModeSelections.push_back({ TranslatableString{ wxString("(4 Stem) Drums, Bass, Vocals, Others"), {}} });
+   mGuiSeparationModeSelections.push_back({ TranslatableString{ wxString("(2 Stem) Instrumental, Vocals - BS-RoFormer (slower, cleaner vocals)"), {}} });
 }
 
 EffectOVMusicSeparation::~EffectOVMusicSeparation()
@@ -277,12 +279,77 @@ bool EffectOVMusicSeparation::Process(EffectInstance&, EffectSettings&)
 
       bool bGoodResult = true;
 
+      // Third entry in the 'Separation Mode' list: BS-RoFormer instead of HTDemucs.
+      const bool bUseBSRoformer = (m_separationModeSelectionChoice == 2);
+
       std::cout << "Creating OpenVINO-based HTDemucs object that will run on " << mSupportedDevices[m_deviceSelectionChoice] << std::endl;
 
       TotalProgress(0.01, XO("Compiling AI Model..."));
 
       std::shared_ptr< ovdemucs::HTDemucs > pHTDemucs;
+      std::shared_ptr< ovbsroformer::BSRoformer > pBSRoformer;
+
+      if (bUseBSRoformer)
+      {
+         // Look for the model in a folder that doesn't need admin rights to write to first
+         // (C:\Users\<user>\AppData\Roaming\audacity\openvino-models), then next to Audacity.
+         const wxString sep = wxFileName::GetPathSeparator();
+         std::vector<wxString> search_folders = {
+            wxFileName(FileNames::DataDir(), wxT("openvino-models")).GetFullPath(),
+            model_folder
+         };
+
+         std::string bsr_path;
+         std::string searched;
+         for (const auto& folder : search_folders)
+         {
+            const wxString candidate = folder + sep + wxT("bs_roformer") + sep + wxT("bs_roformer.xml");
+            searched += "    " + audacity::ToUTF8(wxFileName(folder, wxT("bs_roformer")).GetFullPath()) + "\n";
+            if (bsr_path.empty() && wxFileName::FileExists(candidate))
+            {
+               bsr_path = audacity::ToUTF8(candidate);
+            }
+         }
+
+         if (bsr_path.empty())
+         {
+            throw std::runtime_error("The BS-RoFormer model was not found.\nPlease place bs_roformer.xml and bs_roformer.bin in one of these folders:\n" + searched);
+         }
+
+         std::cout << "bs_roformer_path = " << bsr_path << std::endl;
+         std::cout << "Creating OpenVINO-based BS-RoFormer object that will run on " << mSupportedDevices[m_deviceSelectionChoice] << std::endl;
+
+         auto device = mSupportedDevices[m_deviceSelectionChoice];
+         auto create_bsr_fut = std::async(std::launch::async, [&bsr_path, &device, &cache_path]() {
+
+            // WA for OpenVINO locale caching issue (https://github.com/openvinotoolkit/openvino/issues/24370)
+            OVLocaleWorkaround wa;
+            return std::make_shared< ovbsroformer::BSRoformer >(bsr_path.c_str(), device, cache_path);
+            });
+
+         std::future_status status;
+         float total_time = 0.f;
+         do {
+            using namespace std::chrono_literals;
+            status = create_bsr_fut.wait_for(0.5s);
+            {
+               std::string message = "Loading Music Separation AI Model to " + device + "...";
+               if (total_time > 10)
+               {
+                  message += " (This could take a while if this is the first time running this feature with this device)";
+               }
+               TotalProgress(0.01, TranslatableString{ wxString(message), {} });
+            }
+
+            total_time += 0.5;
+
+         } while (status != std::future_status::ready);
+
+         pBSRoformer = create_bsr_fut.get();
+      }
+
       
+      if (!bUseBSRoformer)
       {
          auto device = mSupportedDevices[m_deviceSelectionChoice];
          auto create_htdemucs_fut = std::async(std::launch::async, [&demucs_v4_path, &device, &cache_path]() {
@@ -440,15 +507,44 @@ bool EffectOVMusicSeparation::Process(EffectInstance&, EffectSettings&)
             //1: bass
             //2: other instruments
             //3: vocals
-            float* pOut[4];
-            bool demucs_success = pHTDemucs->Apply(entire_input.get(),
-               total_samples,
-               pOut[0],
-               pOut[1],
-               pOut[2],
-               pOut[3],
-               mNumberOfShifts,
-               HTDemucsProgressUpdate, this);
+            float* pOut[4] = { nullptr, nullptr, nullptr, nullptr };
+
+            // (BS-RoFormer only) instrumental = original - vocals
+            std::vector<float> bsrInstrumental;
+
+            bool demucs_success = false;
+            if (bUseBSRoformer)
+            {
+               //0: instrumental
+               //1: vocals
+               float* pVocals = nullptr;
+               demucs_success = pBSRoformer->Apply(entire_input.get(),
+                  total_samples,
+                  pVocals,
+                  HTDemucsProgressUpdate, this);
+
+               if (demucs_success)
+               {
+                  bsrInstrumental.resize(total_samples * 2);
+                  for (size_t i = 0; i < total_samples * 2; i++)
+                  {
+                     bsrInstrumental[i] = entire_input.get()[i] - pVocals[i];
+                  }
+                  pOut[0] = bsrInstrumental.data();
+                  pOut[1] = pVocals;
+               }
+            }
+            else
+            {
+               demucs_success = pHTDemucs->Apply(entire_input.get(),
+                  total_samples,
+                  pOut[0],
+                  pOut[1],
+                  pOut[2],
+                  pOut[3],
+                  mNumberOfShifts,
+                  HTDemucsProgressUpdate, this);
+            }
 
             if (!demucs_success)
             {
@@ -460,7 +556,11 @@ bool EffectOVMusicSeparation::Process(EffectInstance&, EffectSettings&)
                ViewInfo::Get(*pProject).selectedRegion;
 
             std::vector<std::string> sourceLabels;
-            if (m_separationModeSelectionChoice == 0)
+            if (bUseBSRoformer)
+            {
+               sourceLabels = { "Instrumental", "Vocals" };
+            }
+            else if (m_separationModeSelectionChoice == 0)
             {
                sourceLabels = { "Instrumental", "Vocals" };
 
@@ -553,7 +653,8 @@ bool EffectOVMusicSeparation::Process(EffectInstance&, EffectSettings&)
    catch (const std::exception& error) {
       wxLogError("In Music Separation, exception: %s", error.what());
       EffectUIServices::DoMessageBox(*this,
-         XO("Music Separation failed. See details in Help->Diagnostics->Show Log..."),
+         TranslatableString{ wxString("Music Separation failed:\n\n") + wxString::FromUTF8(error.what()) +
+            wxString("\n\nSee more details in Help->Diagnostics->Show Log..."), {} },
          wxICON_STOP,
          XO("Error"));
    }
